@@ -691,60 +691,117 @@ const SCREEN_IMAGES = {
   F4: 'img/f4_gamma.jpg'
 };
 
-const IMAGE_DISCLAIMER = 'Las imágenes de este simulador fueron generadas con inteligencia artificial y no corresponden a un centro de zoonosis';
+// Leyenda fija que se muestra al pie de todas las pantallas.
+const IMAGE_DISCLAIMER = 'Las imágenes de este simulador fueron generadas con inteligencia artificial y no corresponden a una planta real';
+
+/* ---------- Voz (speechSynthesis del navegador, sin servicios externos) ---------- */
+
+let speechToken = 0;
+
+function speechSupported() {
+  return ('speechSynthesis' in window) && typeof SpeechSynthesisUtterance !== 'undefined';
+}
 
 function stopSpeech() {
-  if ('speechSynthesis' in window) {
+  speechToken++; // invalida cualquier lectura pendiente
+  if (speechSupported()) {
     window.speechSynthesis.cancel();
   }
 }
 
+// La voz usa estas sustituciones; el texto visible en pantalla no se modifica.
 function speechSafeText(value) {
   return String(value || '')
-    // Expandir formas inclusivas solo en la locución; el texto visible no cambia.
     .replace(/\btutor\/a\b/gi, 'tutor o tutora')
-    .replace(/\bLIE\b/gi, 'límite inferior de explosividad')
+    .replace(/\bLIE\b/g, 'límite inferior de explosividad')
     .replace(/(\d+(?:[.,]\d+)?)\s*%/g, '$1 por ciento');
 }
 
-function speakCurrentScreen() {
-  if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
-    return;
+function pickSpanishVoice() {
+  const voices = window.speechSynthesis.getVoices() || [];
+  const norm = v => String(v.lang || '').replace('_', '-').toLowerCase();
+  const spanish = voices.filter(v => norm(v) === 'es' || norm(v).indexOf('es-') === 0);
+  const preferred = ['es-ar', 'es-419', 'es-uy', 'es-mx', 'es-us', 'es-cl', 'es-co', 'es-es'];
+  for (let i = 0; i < preferred.length; i++) {
+    const hit = spanish.find(v => norm(v) === preferred[i]);
+    if (hit) return hit;
   }
+  return spanish[0] || null;
+}
+
+// Parte el texto en fragmentos cortos: algunos navegadores cortan las lecturas largas.
+function chunkForSpeech(text, max) {
+  const sentences = text.match(/[^.!?…]+[.!?…]*\s*/g) || [text];
+  const out = [];
+  let cur = '';
+  sentences.forEach(s => {
+    if (cur && (cur + s).length > max) {
+      out.push(cur.trim());
+      cur = s;
+    } else {
+      cur += s;
+    }
+  });
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function withEndMark(t) {
+  const s = String(t || '').trim();
+  if (!s) return '';
+  return /[.!?…:;]$/.test(s) ? s : s + '.';
+}
+
+function speakCurrentScreen() {
+  if (!speechSupported()) return;
 
   stopSpeech();
+  const myToken = speechToken;
 
   const node = DATOS_SIMULADOR.nodes.find(n => n.id === state.currentNodeId);
   if (!node) return;
 
-  let parts = [node.title];
+  const parts = [];
 
   if (state.pendingConsequence) {
+    // En esta pantalla se ve el rótulo "Consecuencia inmediata" y el texto.
+    parts.push('Consecuencia inmediata');
     parts.push(state.pendingConsequence.text);
   } else {
+    parts.push(node.title);
     parts.push(node.text);
 
     if (node.type !== 'final') {
-      const visibleOptions = DATOS_SIMULADOR.options.filter(
-        o => o.from === node.id && (!o.appearCondition || evalCondition(state.vars, o.appearCondition))
-      );
-      visibleOptions.forEach(option => {
-        parts.push(option.label + '. ' + option.text);
-      });
+      DATOS_SIMULADOR.options
+        .filter(o => o.from === node.id && (!o.appearCondition || evalCondition(state.vars, o.appearCondition)))
+        .forEach(o => parts.push(o.label + '. ' + o.text));
     } else {
       parts.push(node.closingComment);
     }
   }
 
-  const utterance = new SpeechSynthesisUtterance(speechSafeText(parts.filter(Boolean).join('. ')));
-  utterance.lang = 'es-AR';
-  utterance.rate = 1;
-  utterance.pitch = 1;
-  window.speechSynthesis.speak(utterance);
+  const spoken = speechSafeText(parts.map(withEndMark).filter(Boolean).join(' '));
+  const chunks = chunkForSpeech(spoken, 200);
+
+  // Pequeña espera tras cancelar: evita que algunos navegadores descarten la lectura nueva.
+  setTimeout(function () {
+    if (myToken !== speechToken) return; // el usuario cambió de pantalla o pulsó Detener
+    const voice = pickSpanishVoice();
+    chunks.forEach(chunk => {
+      const u = new SpeechSynthesisUtterance(chunk);
+      u.lang = voice ? voice.lang : 'es-AR';
+      if (voice) u.voice = voice;
+      u.rate = 1;
+      u.pitch = 1;
+      window.speechSynthesis.speak(u);
+    });
+  }, 60);
 }
 
 function multimodalControlsHtml() {
-  return '<div class="multimodal-controls" aria-label="Controles de lectura">' +
+  // Si el navegador no soporta voz, no se muestran los botones: todo el contenido sigue visible.
+  if (!speechSupported()) return '';
+  return '<div class="multimodal-controls" role="group" aria-label="Controles de lectura en voz alta">' +
     '<button type="button" onclick="speakCurrentScreen()">Escuchar</button>' +
     '<button type="button" onclick="stopSpeech()">Detener</button>' +
     '</div>';
@@ -786,7 +843,7 @@ function render() {
   const imagePath = SCREEN_IMAGES[node.id];
   let visual = '';
   if (imagePath) {
-    visual = '<div class="visual-box"><img src="' + imagePath + '" alt="" onerror="this.parentNode.style.display=\'none\'"></div>';
+    visual = '<div class="visual-box"><img src="' + imagePath + '" alt="' + escapeHtml(node.visualPrompt) + '" decoding="async" onerror="this.parentNode.style.display=\'none\'"></div>';
   } else if (node.visualType === 'svg' && node.visualContent) {
     visual = '<div class="visual-box">' + node.visualContent + '</div>';
   }
@@ -907,6 +964,10 @@ function restartSim() {
   };
   render();
 }
+
+window.addEventListener('pagehide', stopSpeech);
+window.addEventListener('beforeunload', stopSpeech);
+if (speechSupported()) { window.speechSynthesis.getVoices(); }
 
 state.vars = initVars();
 render();
